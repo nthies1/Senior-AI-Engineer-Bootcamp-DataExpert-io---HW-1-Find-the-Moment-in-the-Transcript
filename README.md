@@ -1,0 +1,2 @@
+# Senior-AI-Engineer-Bootcamp-DataExpert-io---HW-1-Find-the-Moment-in-the-Transcript
+Build a Snowflake search workflow that answers a question about a DataExpert lesson and tells a learner where to jump in the recording. Compare Day 2’s character-based transcript chunks with windows built from the API’s timed cues. A search can find the right passage and still send the learner to the wrong moment; measure both.
