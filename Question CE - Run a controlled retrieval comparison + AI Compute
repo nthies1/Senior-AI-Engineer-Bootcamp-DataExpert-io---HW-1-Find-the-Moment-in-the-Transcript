@@ -1,0 +1,270 @@
+USE ROLE all_users_role;
+USE DATABASE bootcamp;
+USE SCHEMA student_nickthies;
+
+-- One search corpus holding both HW1 chunkings of the two assigned lessons:
+-- character chunks (hw1_transcript_chunks) and ~40 s cue windows (hw1_cue_chunks).
+-- source_type tells them apart so retrieval can be compared per corpus.
+CREATE OR REPLACE TABLE search_corpus AS
+SELECT chunk_id AS source_id, 'transcript' AS source_type, lesson_id, lesson_slug, lesson_title,
+       -- Times are estimated from position in the text (step 4), hence "about".
+       lesson_title || ', transcript about ' || fmt_ts(start_seconds) || '-' || fmt_ts(end_seconds) AS citation,
+       'Lesson: ' || lesson_title || '\n' || chunk_text AS search_text,
+       start_seconds, end_seconds,
+       chunk_index, NULL::NUMBER AS bucket_id, NULL::NUMBER AS cue_count
+FROM hw1_transcript_chunks
+UNION ALL
+-- Cue times come straight from the cue timestamps (step 5), so no "about".
+SELECT source_id, 'cue', lesson_id, lesson_slug, lesson_title,
+       lesson_title || ', transcript ' || fmt_ts(start_second) || '-' || fmt_ts(end_second),
+       'Lesson: ' || lesson_title || '\n' || chunk_text,
+       start_second, end_second,
+       NULL, bucket_id, cue_count
+FROM hw1_cue_chunks;
+
+select * from search_corpus;
+
+
+-- CREATE EMBEDDINGS
+CREATE OR REPLACE TABLE text_embeddings AS
+SELECT source_id,
+       source_type,
+       'snowflake-arctic-embed-l-v2.0' AS embedding_model,
+       AI_EMBED('snowflake-arctic-embed-l-v2.0', search_text) AS embedding
+FROM search_corpus;
+
+SELECT source_type, COUNT(*) AS embedded, COUNT_IF(embedding IS NULL) AS failed
+FROM text_embeddings
+GROUP BY source_type;
+
+-- CONTROLLED COMPARISON. Held constant for both corpora:
+-- * ranking: VECTOR_COSINE_SIMILARITY, highest first, tie-break source_id ASC
+-- * model:   snowflake-arctic-embed-l-v2.0 (same as text_embeddings)
+-- * text:    'Lesson: <title>\n<chunk text>' for documents, 'query: ' + question text only
+-- * scope:   the same two assigned lessons and the same hw1_questions
+-- * top-k:   3 per question per corpus
+-- Evidence intervals are NOT used here, so the run can't be tuned to them.
+SET top_k = 3;
+
+-- Embed each question once and reuse the same vector for both corpora.
+CREATE OR REPLACE TABLE hw1_question_embeddings AS
+SELECT question_id, question_text, is_scored,
+       AI_EMBED('snowflake-arctic-embed-l-v2.0', 'query: ' || question_text) AS query_vector
+FROM hw1_questions;
+
+-- Rank each corpus separately (PARTITION BY source_type) and keep the top k.
+CREATE OR REPLACE TABLE hw1_ranked_results AS
+SELECT q.question_id, q.is_scored, e.source_type, c.source_id, c.lesson_slug, c.citation,
+       c.start_seconds, c.end_seconds,
+       VECTOR_COSINE_SIMILARITY(e.embedding, q.query_vector) AS similarity,
+       ROW_NUMBER() OVER (PARTITION BY q.question_id, e.source_type
+                          ORDER BY similarity DESC, c.source_id ASC) AS rank
+FROM hw1_question_embeddings q
+CROSS JOIN text_embeddings e
+JOIN search_corpus c ON c.source_id = e.source_id
+QUALIFY rank <= $top_k;
+
+-- Side-by-side view for review: question next to each retrieved chunk's text,
+-- so you can eyeball whether the top-ranked text actually answers it.
+SELECT r.question_id, q.question_text, r.source_type, r.rank,
+       ROUND(r.similarity, 3) AS similarity, r.citation,
+       REGEXP_REPLACE(c.search_text, '^Lesson: [^\n]*\n', '') AS chunk_text
+FROM hw1_ranked_results r
+JOIN hw1_question_embeddings q ON q.question_id = r.question_id
+JOIN search_corpus c ON c.source_id = r.source_id
+ORDER BY r.question_id, r.source_type, r.rank;
+
+-- =====================================================================
+-- EXPORTS. Both tables read the saved hw1_ranked_results; nothing is re-searched.
+-- method: 'character' = 1,500-char transcript chunks, 'cue' = ~40 s cue windows.
+-- jump_second rule (same for both methods): the chunk's start second.
+--   character chunks: start is estimated from text position (step 4);
+--   cue windows: start is the first cue's real timestamp (step 5).
+-- =====================================================================
+
+-- ranked_results.csv: top 3 per scored question and method, 1-based ranks.
+CREATE OR REPLACE TABLE hw1_ranked_results_export AS
+SELECT question_id,
+       IFF(source_type = 'transcript', 'character', 'cue') AS method,
+       rank,
+       source_id,
+       lesson_slug,
+       start_seconds AS start_second,
+       end_seconds   AS end_second,
+       start_seconds AS jump_second
+FROM hw1_ranked_results
+WHERE is_scored;
+
+SELECT * FROM hw1_ranked_results_export ORDER BY question_id, method, rank;
+
+-- run_log.csv: one row for each of the 16 scored question/method pairs,
+-- including pairs that returned zero rows or whose query embedding failed.
+CREATE OR REPLACE TABLE hw1_run_log AS
+WITH pairs AS (
+    SELECT q.question_id, q.question_text, q.query_vector, m.method, m.source_type
+    FROM hw1_question_embeddings q
+    CROSS JOIN (SELECT 'character' AS method, 'transcript' AS source_type
+                UNION ALL SELECT 'cue', 'cue') m
+    WHERE q.is_scored
+)
+SELECT p.question_id, p.method, p.question_text,
+       'snowflake-arctic-embed-l-v2.0' AS embedding_model,
+       'cosine similarity desc, source_id asc' AS ranking,
+       $top_k AS top_k,
+       COUNT(r.source_id) AS rows_returned,
+       CASE WHEN p.query_vector IS NULL THEN 'failed'
+            WHEN COUNT(r.source_id) = 0 THEN 'zero_rows'
+            ELSE 'ok' END AS status,
+       IFF(p.query_vector IS NULL, 'query embedding is NULL', NULL) AS error_message,
+       ROUND(MAX(r.similarity), 3) AS top_similarity,
+       CURRENT_TIMESTAMP() AS logged_at
+FROM pairs p
+LEFT JOIN hw1_ranked_results r
+       ON r.question_id = p.question_id AND r.source_type = p.source_type
+GROUP BY p.question_id, p.method, p.question_text, p.query_vector;
+
+SELECT * EXCLUDE question_text FROM hw1_run_log ORDER BY question_id, method;
+
+-- =====================================================================
+-- GROUNDED ANSWER for one supported question. No new search: the sources
+-- are the saved top 3 rows in hw1_ranked_results for that question/method.
+-- The model returns answer + quote + source_id only. Lesson and jump point
+-- are looked up from the saved row, never generated by the model.
+-- =====================================================================
+SET answer_question = 'Q1';
+SET answer_source_type = 'cue';   -- 'cue' or 'transcript' (character chunks)
+-- Your lesson tables have no player URL. Put the player's base URL here
+-- (e.g. one that accepts ?t=<seconds>) to get a jump link; '' = no link.
+SET player_base_url = '';
+
+CREATE OR REPLACE TABLE hw1_answer_runs AS
+WITH sources AS (
+    -- The saved list of retrieved sources, with the exact text that was ranked.
+    SELECT r.question_id, r.rank, r.source_id,
+           REGEXP_REPLACE(c.search_text, '^Lesson: [^\n]*\n', '') AS source_text
+    FROM hw1_ranked_results r
+    JOIN search_corpus c ON c.source_id = r.source_id
+    WHERE r.question_id = $answer_question AND r.source_type = $answer_source_type
+),
+prompt AS (
+    SELECT q.question_id, q.question_text,
+           'Answer the question using ONLY the sources below. Return the answer, '
+           || 'one exact quote copied word for word from a single source, and that '
+           || 'source''s source_id. If the sources do not answer it, say so and '
+           || 'leave quote and source_id empty.\n\nQuestion: ' || q.question_text
+           || '\n\nSources:\n'
+           || LISTAGG('[source_id: ' || s.source_id || ']\n' || s.source_text, '\n\n')
+                  WITHIN GROUP (ORDER BY s.rank) AS prompt_text
+    FROM hw1_question_embeddings q
+    JOIN sources s ON s.question_id = q.question_id
+    GROUP BY q.question_id, q.question_text
+)
+SELECT question_id, question_text, prompt_text,
+       AI_COMPLETE(
+           model => 'llama3.3-70b',
+           prompt => prompt_text,
+           model_parameters => {'temperature': 0},
+           response_format => {
+               'type': 'json',
+               'schema': {'type': 'object',
+                          'properties': {'answer':    {'type': 'string'},
+                                         'quote':     {'type': 'string'},
+                                         'source_id': {'type': 'string'}},
+                          'required': ['answer', 'quote', 'source_id']}}
+       ) AS response,
+       CURRENT_TIMESTAMP() AS answered_at
+FROM prompt;
+
+-- Verify and cite. The quote must appear in the cited source's text (compared
+-- case-insensitively with punctuation and spacing removed, because cue text has
+-- no punctuation), and the source_id must be one of the retrieved rows.
+-- Lesson and jump_second come from the saved export row for that source.
+SELECT a.question_id,
+       a.response:answer::VARCHAR    AS answer,
+       a.response:quote::VARCHAR     AS quote,
+       a.response:source_id::VARCHAR AS cited_source_id,
+       x.rank IS NOT NULL            AS source_was_retrieved,
+       COALESCE(TRIM(a.response:quote::VARCHAR) <> '' AND CONTAINS(
+           REGEXP_REPLACE(LOWER(c.search_text), '[^a-z0-9]+', ' '),
+           TRIM(REGEXP_REPLACE(LOWER(a.response:quote::VARCHAR), '[^a-z0-9]+', ' '))),
+           FALSE)                    AS quote_verified,
+       c.lesson_title,
+       x.jump_second,
+       fmt_ts(x.jump_second)         AS timestamp,
+       IFF($player_base_url = '', NULL,
+           $player_base_url || x.lesson_slug || '?t=' || FLOOR(x.jump_second)) AS jump_link
+FROM hw1_answer_runs a
+LEFT JOIN hw1_ranked_results_export x
+       ON x.question_id = a.question_id
+      AND x.method = IFF($answer_source_type = 'transcript', 'character', 'cue')
+      AND x.source_id = a.response:source_id::VARCHAR
+LEFT JOIN search_corpus c ON c.source_id = x.source_id;
+
+-- =====================================================================
+-- U1 ABSTENTION CHECK (unscored, not in the ranking export or scoring).
+-- Same workflow as Q1: same saved top 3 rows from hw1_ranked_results, same
+-- method, model, temperature and JSON format. Only change: the model must
+-- reply with an exact refusal sentence when the sources don't support an
+-- answer. Saved to its own table so the Q1 answer above is kept.
+-- =====================================================================
+SET abstain_text = 'I could not find that in the assigned transcripts.';
+
+CREATE OR REPLACE TABLE hw1_u1_answer_run AS
+WITH sources AS (
+    SELECT r.question_id, r.rank, r.source_id,
+           REGEXP_REPLACE(c.search_text, '^Lesson: [^\n]*\n', '') AS source_text
+    FROM hw1_ranked_results r
+    JOIN search_corpus c ON c.source_id = r.source_id
+    WHERE r.question_id = 'U1' AND r.source_type = $answer_source_type
+),
+prompt AS (
+    SELECT q.question_id, q.question_text,
+           'Answer the question using ONLY the sources below. Return the answer, '
+           || 'one exact quote copied word for word from a single source, and that '
+           || 'source''s source_id. If the sources do not support an answer, set '
+           || 'answer to exactly "' || $abstain_text || '" and leave quote and '
+           || 'source_id empty.\n\nQuestion: ' || q.question_text
+           || '\n\nSources:\n'
+           || LISTAGG('[source_id: ' || s.source_id || ']\n' || s.source_text, '\n\n')
+                  WITHIN GROUP (ORDER BY s.rank) AS prompt_text
+    FROM hw1_question_embeddings q
+    JOIN sources s ON s.question_id = q.question_id
+    GROUP BY q.question_id, q.question_text
+)
+SELECT question_id, question_text, prompt_text,
+       AI_COMPLETE(
+           model => 'llama3.3-70b',
+           prompt => prompt_text,
+           model_parameters => {'temperature': 0},
+           response_format => {
+               'type': 'json',
+               'schema': {'type': 'object',
+                          'properties': {'answer':    {'type': 'string'},
+                                         'quote':     {'type': 'string'},
+                                         'source_id': {'type': 'string'}},
+                          'required': ['answer', 'quote', 'source_id']}}
+       ) AS response,
+       CURRENT_TIMESTAMP() AS answered_at
+FROM prompt;
+
+-- Actual output and abstention verdict. abstained = the answer is the refusal
+-- sentence AND no quote/source was cited. If it did cite something, the same
+-- quote/source checks as Q1 apply, using the saved U1 rows for the lookup.
+SELECT a.question_id,
+       a.response                                  AS raw_output,
+       a.response:answer::VARCHAR                  AS answer,
+       a.response:quote::VARCHAR                   AS quote,
+       a.response:source_id::VARCHAR               AS cited_source_id,
+       COALESCE(TRIM(a.response:answer::VARCHAR) ILIKE '%' || RTRIM($abstain_text, '.') || '%'
+                AND COALESCE(TRIM(a.response:quote::VARCHAR), '') = ''
+                AND COALESCE(TRIM(a.response:source_id::VARCHAR), '') = '', FALSE) AS abstained,
+       r.rank IS NOT NULL                          AS source_was_retrieved,
+       c.lesson_title,
+       fmt_ts(r.start_seconds)                     AS timestamp
+FROM hw1_u1_answer_run a
+LEFT JOIN hw1_ranked_results r
+       ON r.question_id = a.question_id
+      AND r.source_type = $answer_source_type
+      AND r.source_id = a.response:source_id::VARCHAR
+LEFT JOIN search_corpus c ON c.source_id = r.source_id;
+
