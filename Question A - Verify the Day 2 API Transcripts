@@ -1,0 +1,56 @@
+USE ROLE all_users_role;
+USE WAREHOUSE compute_wh;
+USE DATABASE bootcamp;
+USE SCHEMA student_nickthies;
+
+
+--A. Verify the Day 2 API transcripts (15 points)
+-- Transcript readiness: latest Day 2 run per assigned lesson (no re-fetch).
+CREATE OR REPLACE VIEW hw1_transcript_inventory AS
+SELECT a.lesson_slot, a.lesson_slug, t.run_id, t.fetched_at,
+        --Cue Count taken as length of that array
+       ARRAY_SIZE(t.transcript:cues) AS cue_count,
+       --Transcript Text at least 1 character
+       COALESCE(LENGTH(TRIM(t.transcript_text)), 0) > 0 AS has_full_text,
+       --Transcript Cues Array at least 1 entry
+       COALESCE(ARRAY_SIZE(t.transcript:cues), 0) > 0 AS has_cues
+FROM hw1_assigned_lessons a
+LEFT JOIN lesson_transcripts t 
+ON t.lesson_slug = a.lesson_slug
+QUALIFY ROW_NUMBER() OVER (PARTITION BY a.lesson_slug ORDER BY t.fetched_at DESC NULLS LAST) = 1;
+
+-- Must return TRUE.
+SELECT COUNT(*) = 2 AND COUNT_IF(has_full_text AND has_cues) = 2 AS transcripts_ready
+FROM hw1_transcript_inventory;
+
+-- Redacted export: no transcript text or cue content.
+SELECT lesson_slot, lesson_slug, run_id, fetched_at, cue_count
+FROM hw1_transcript_inventory
+ORDER BY lesson_slot;
+
+
+--Requirement
+--Join HW1_ASSIGNED_LESSONS to LESSON_TRANSCRIPTS on lesson_slug  Lines 11–13  
+--FROM hw1_assigned_lessons a LEFT JOIN lesson_transcripts t ON t.lesson_slug = a.lesson_slug. The LEFT JOIN keeps an assigned lesson even if it has no transcript, --so a missing one makes the check fail instead of disappearing.
+
+--Use existing Day 2 runs, no re-fetch  Lines 2, 14 
+--Only reads the lesson_transcripts table that's already loaded. QUALIFY ROW_NUMBER() ... ORDER BY t.fetched_at --DESC NULLS LAST = 1 keeps the latest run for each --lesson.
+
+--Full transcript text  Line 8  
+--has_full_text: transcript_text has at least one character after trimming.
+
+--Nonempty transcript:cues array  Line 10 
+--has_cues: ARRAY_SIZE(transcript:cues) > 0.
+
+--Confirm both lessons pass  Lines 17–18  
+--transcripts_ready is TRUE only if there are exactly 2 lessons and both have text and cues.
+
+--Redacted export with lesson slugs, run_id, fetched_at and cue_count  Lines 21–23  
+--Selects only those fields, plus lesson_slot for ordering, with no transcript text or cue content. Run it and download the results as CSV.
+--cue_count  Line 6  ARRAY_SIZE(t.transcript:cues).
+
+--HW1 STEP 4: CHUNK THE TWO ASSIGNED LESSONS' FULL TRANSCRIPTS WITH
+--SPLIT_TEXT_RECURSIVE_CHARACTER (ADAPTED FROM DAY 2'S 04_CHUNK_TRANSCRIPTS.SQL).
+
+-- No cues: the splitter works on the punctuated transcript_text directly, and
+-- each chunk gets an estimated time range from where it sits in the text.
