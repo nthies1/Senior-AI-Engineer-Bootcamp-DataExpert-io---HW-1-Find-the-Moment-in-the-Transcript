@@ -1,0 +1,287 @@
+--HW1 STEP 4: CHUNK THE TWO ASSIGNED LESSONS' FULL TRANSCRIPTS WITH
+--SPLIT_TEXT_RECURSIVE_CHARACTER (ADAPTED FROM DAY 2'S 04_CHUNK_TRANSCRIPTS.SQL).
+
+-- No cues: the splitter works on the punctuated transcript_text directly, and
+-- each chunk gets an estimated time range from where it sits in the text.
+
+
+
+--CHUNK CORPUS
+-- Set the session context: role, database, and your student schema.
+USE ROLE all_users_role;
+USE WAREHOUSE compute_wh;
+USE DATABASE bootcamp;
+USE SCHEMA student_nickthies;
+
+-- 4a. Preview the input: one long, punctuated string per ASSIGNED lesson.
+-- The inner join to hw1_assigned_lessons limits everything to the two HW1 lessons.
+SELECT
+    a.lesson_slot,
+    t.lesson_slug,
+    LENGTH(t.transcript_text)    AS characters,
+    fmt_ts(t.duration_seconds)   AS duration,
+    LEFT(t.transcript_text, 400) AS preview
+FROM lesson_transcripts AS t
+INNER JOIN hw1_assigned_lessons AS a
+    ON a.lesson_slug = t.lesson_slug
+WHERE TRIM(t.transcript_text) <> ''
+ORDER BY a.lesson_slot;
+
+-- 4b. Chunk. Sizes are characters, not tokens: 1,500 characters is about
+-- 300 tokens (~90 s of speech), under the 512-token Cortex Search guidance.
+-- The 200-character overlap repeats a sentence or two so a sentence on a
+-- boundary appears whole in at least one chunk.
+-- Times are estimates: a chunk starting 40% into the text starts ~40% into
+-- the recording. Expect drift of tens of seconds.
+CREATE OR REPLACE TABLE hw1_transcript_chunks AS
+WITH assigned AS (
+    -- Step 1: keep only the latest Day 2 run for each of the two assigned
+    -- lessons, and only rows with non-empty transcript text.
+    SELECT t.*
+    FROM lesson_transcripts t
+    JOIN hw1_assigned_lessons a ON a.lesson_slug = t.lesson_slug
+    WHERE TRIM(t.transcript_text) <> ''
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY t.lesson_slug ORDER BY t.fetched_at DESC) = 1
+),
+clean AS (
+    -- Step 2: collapse repeated spaces/tabs. The splitter drops empty pieces,
+    -- so double spaces would make a chunk impossible to locate in the original.
+    SELECT run_id, lesson_id, lesson_slug, lesson_title, duration_seconds,
+           TRIM(REGEXP_REPLACE(transcript_text, '[ \\t]+', ' ')) AS full_text
+    FROM assigned
+),
+splitter AS (
+    -- Step 3: split into 1,500-character chunks with 200-character overlap,
+    -- then find where each chunk starts in the cleaned text (1-based; 0 = not found).
+    SELECT c.run_id, c.lesson_id, c.lesson_slug, c.lesson_title, c.duration_seconds,
+           LENGTH(c.full_text) AS total_characters,
+           s.index AS chunk_index,
+           s.value::VARCHAR AS chunk_text,
+           POSITION(s.value::VARCHAR IN c.full_text) AS start_char
+    FROM clean c,
+         LATERAL FLATTEN(INPUT => SNOWFLAKE.CORTEX.SPLIT_TEXT_RECURSIVE_CHARACTER(
+             c.full_text, 'none', 1500, 200)) s
+)
+-- Step 4: build the chunk ID, character range, and estimated time range
+-- (character position / total characters * duration).
+SELECT lesson_slug || ':t' || LPAD(chunk_index::VARCHAR, 4, '0') AS chunk_id,
+       run_id, lesson_id, lesson_slug, lesson_title, chunk_index,
+       NULLIF(start_char, 0) AS start_char,
+       NULLIF(start_char, 0) + LENGTH(chunk_text) - 1 AS end_char,
+       ROUND((NULLIF(start_char, 0) - 1) / total_characters * duration_seconds, 1) AS start_seconds,
+       ROUND(LEAST(NULLIF(start_char, 0) - 1 + LENGTH(chunk_text), total_characters)
+             / total_characters * duration_seconds, 1) AS end_seconds,
+       TRIM(REGEXP_REPLACE(chunk_text, '\\s+', ' ')) AS chunk_text
+FROM splitter;
+
+-- 4c. Inspect: every chunk should have a time range and overlap the next one.
+SELECT chunk_id, fmt_ts(start_seconds) AS starts, fmt_ts(end_seconds) AS ends,
+       LENGTH(chunk_text) AS characters,
+       LEFT(chunk_text, 160) AS preview, RIGHT(chunk_text, 80) AS ending
+FROM hw1_transcript_chunks
+ORDER BY lesson_slug, chunk_index
+LIMIT 25;
+
+-- Per-lesson summary. Expect exactly 2 lessons; overlap up to ~200 characters.
+SELECT lesson_slug, COUNT(*) AS chunks,
+       ROUND(AVG(LENGTH(chunk_text))) AS avg_characters,
+       ROUND(AVG(end_seconds - start_seconds)) AS avg_seconds,
+       ROUND(AVG(prev_end_char - start_char + 1)) AS avg_overlap_characters
+FROM (SELECT *, LAG(end_char) OVER (PARTITION BY lesson_slug ORDER BY chunk_index) AS prev_end_char
+      FROM hw1_transcript_chunks)
+GROUP BY lesson_slug;
+
+-- Chunks with no position? Expect 0 rows. A row means the splitter changed
+-- the text, so that chunk has no estimated time.
+SELECT chunk_id, LEFT(chunk_text, 160) AS preview
+FROM hw1_transcript_chunks
+WHERE start_char IS NULL;
+
+-- Gaps? Expect 0 rows: each chunk should start at or before the previous
+-- chunk's end, so no part of the transcript is skipped.
+SELECT lesson_slug, chunk_index, prev_end_char, start_char
+FROM (SELECT lesson_slug, chunk_index, start_char,
+             LAG(end_char) OVER (PARTITION BY lesson_slug ORDER BY chunk_index) AS prev_end_char
+      FROM hw1_transcript_chunks)
+WHERE start_char > prev_end_char + 2;
+
+--END CHUNK CORPUS
+
+-- =====================================================================
+-- HW1 Step 5 (CUE corpus): group the raw transcript:cues into ~40 s windows.
+-- Each cue element looks like {"start": 0.5, "end": 4.28, "text": "..."}.
+--
+-- GROUPING RULE: each cue goes into a 40-second bucket by its START time.
+--   bucket_id = FLOOR(cue_start / 40)
+-- * The whole cue stays in the bucket its start falls in. A cue from 39 s to
+--   42 s stays whole in bucket 0, so no cue is cut at a boundary.
+-- * Chunk bounds are the first cue's start and the last cue's end, not the
+--   bucket edges.
+-- * 40 s is a target, not a guarantee. A pause can leave a short chunk, the
+--   last cue can run past the bucket edge, and the final chunk can be short.
+-- Assumptions (checked in 5a and 5c): one transcript row per lesson, and
+-- cues stored in chronological array order.
+-- =====================================================================
+
+-- 5a. Assumption check: one transcript row per assigned lesson?
+-- Expect transcript_rows = 1 for both lessons. If a lesson has more than 1,
+-- the flatten below keeps only its latest run.
+SELECT a.lesson_slug, COUNT(t.lesson_slug) AS transcript_rows
+FROM hw1_assigned_lessons a
+LEFT JOIN lesson_transcripts t ON t.lesson_slug = a.lesson_slug
+GROUP BY a.lesson_slug;
+
+-- 5b. Flatten: one row per raw cue, keeping array order, slug, text, and times.
+-- TRY_TO_DOUBLE returns NULL rather than failing on a bad timestamp.
+-- Nothing is dropped here; is_valid marks the cues the filter will keep,
+-- so excluded cues can be counted in 5c.
+
+-- CUE CORPUS
+CREATE OR REPLACE TABLE hw1_transcript_cues AS
+WITH assigned AS (
+    -- Latest Day 2 run of each assigned lesson that has a nonempty cues array.
+    SELECT t.*
+    FROM lesson_transcripts t
+    JOIN hw1_assigned_lessons a ON a.lesson_slug = t.lesson_slug
+    WHERE ARRAY_SIZE(t.transcript:cues) > 0
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY t.lesson_slug ORDER BY t.fetched_at DESC) = 1
+),
+cues AS (
+    SELECT a.run_id, a.lesson_id, a.lesson_slug, a.lesson_title,
+           c.index                               AS cue_index,  -- original array position
+           TRY_TO_DOUBLE(c.value:start::VARCHAR) AS cue_start,
+           TRY_TO_DOUBLE(c.value:end::VARCHAR)   AS cue_end,
+           c.value:text::VARCHAR                 AS cue_text
+    FROM assigned a,
+         LATERAL FLATTEN(INPUT => a.transcript:cues) c
+)
+-- Valid = a start of 0 or more and an end after the start (the hint's filter).
+SELECT *, COALESCE(cue_start >= 0 AND cue_end > cue_start, FALSE) AS is_valid
+FROM cues;
+
+select * from hw1_transcript_cues
+limit 25;
+
+-- 5c. Count excluded cues and check chronological order.
+-- excluded_cues = cues the filter drops.
+-- out_of_order_cues = valid cues that start earlier than the previous valid
+-- cue. Expect 0 if the array-order assumption holds.
+SELECT lesson_slug,
+       COUNT(*)                         AS total_cues,
+       COUNT_IF(is_valid)               AS valid_cues,
+       COUNT_IF(NOT is_valid)           AS excluded_cues,
+       COUNT_IF(cue_start < prev_start) AS out_of_order_cues
+FROM (SELECT lesson_slug, is_valid, cue_start,
+             IFF(is_valid, LAG(IFF(is_valid, cue_start, NULL)) IGNORE NULLS
+                 OVER (PARTITION BY lesson_slug ORDER BY cue_index), NULL) AS prev_start
+      FROM hw1_transcript_cues)
+GROUP BY lesson_slug;
+
+-- 5d. Group valid cues into 40-second start-time buckets.
+CREATE OR REPLACE TABLE hw1_cue_chunks AS
+WITH bucketed AS (
+    -- Step 1: assign each valid cue to a bucket by when it starts.
+    SELECT *, FLOOR(cue_start / 40)::INT AS bucket_id
+    FROM hw1_transcript_cues
+    WHERE is_valid
+)
+-- Step 2: one row per bucket. The bounds come from the actual first and last
+-- cues, and the text joins the cues in array order.
+SELECT lesson_slug,
+       lesson_slug || ':cue:' || bucket_id::VARCHAR AS source_id,
+       ANY_VALUE(run_id)            AS run_id,
+       ANY_VALUE(lesson_id)         AS lesson_id,
+       ANY_VALUE(lesson_title)      AS lesson_title,
+       bucket_id,
+       MIN(cue_index)               AS first_cue_index,
+       MAX(cue_index)               AS last_cue_index,
+       MIN_BY(cue_start, cue_index) AS start_second,
+       MAX_BY(cue_end, cue_index)   AS end_second,
+       COUNT(*)                     AS cue_count,
+       LISTAGG(TRIM(cue_text), ' ') WITHIN GROUP (ORDER BY cue_index) AS chunk_text
+FROM bucketed
+GROUP BY lesson_slug, bucket_id;
+
+select * from hw1_cue_chunks
+limit 25;
+
+-- 5e. Inspect the actual chunk lengths before using them in retrieval.
+SELECT source_id, fmt_ts(start_second) AS starts, fmt_ts(end_second) AS ends,
+       ROUND(end_second - start_second, 1) AS seconds, cue_count,
+       LEFT(chunk_text, 160) AS preview
+FROM hw1_cue_chunks
+ORDER BY lesson_slug, bucket_id
+LIMIT 25;
+
+-- Per-lesson length summary. Expect 2 lessons and an average near 40 s.
+-- cues should equal valid_cues from 5c, so no valid cue is lost.
+SELECT lesson_slug, COUNT(*) AS chunks, SUM(cue_count) AS cues,
+       ROUND(AVG(end_second - start_second), 1)    AS avg_seconds,
+       ROUND(MIN(end_second - start_second), 1)    AS min_seconds,
+       ROUND(MEDIAN(end_second - start_second), 1) AS median_seconds,
+       ROUND(MAX(end_second - start_second), 1)    AS max_seconds,
+       COUNT_IF(end_second - start_second < 20)    AS short_chunks,
+       COUNT_IF(end_second - start_second > 45)    AS long_chunks
+FROM hw1_cue_chunks
+GROUP BY lesson_slug;
+
+-- Short (< 20 s) or long (> 45 s) chunks, to review. Short ones usually come
+-- from a pause or the end of the lesson. Long ones come from a cue that runs
+-- past its bucket edge.
+SELECT source_id, ROUND(end_second - start_second, 1) AS seconds, cue_count,
+       LEFT(chunk_text, 120) AS preview
+FROM hw1_cue_chunks
+WHERE end_second - start_second < 20 OR end_second - start_second > 45
+ORDER BY lesson_slug, bucket_id;
+
+-- 5f. Gap check: skipped cue indexes. Windows are in bucket order, so each
+-- window should start at the cue right after the previous window's last cue
+-- (index step = 1), and contain every index between its first and last cue.
+-- A skipped index is OK only if that cue was excluded as malformed (is_valid
+-- = FALSE). Expect 0 rows with unexplained_skips > 0. time_gap_seconds is
+-- reported for context only: a long gap with no skipped index is a pause in
+-- the recording, not a processing gap.
+WITH windows AS (
+    SELECT lesson_slug, source_id, bucket_id, first_cue_index, last_cue_index,
+           start_second, end_second,
+           LAG(source_id)  OVER (PARTITION BY lesson_slug ORDER BY bucket_id) AS prev_source_id,
+           COALESCE(LAG(last_cue_index) OVER (PARTITION BY lesson_slug ORDER BY bucket_id), -1) AS prev_last_index,
+           LAG(end_second) OVER (PARTITION BY lesson_slug ORDER BY bucket_id) AS prev_end_second
+    FROM hw1_cue_chunks
+),
+skipped AS (
+    -- Every cue index from just after the previous window up to this window's
+    -- last cue that was not grouped into this window.
+    SELECT w.lesson_slug, w.source_id, c.cue_index, c.is_valid
+    FROM windows w
+    JOIN hw1_transcript_cues c
+      ON c.lesson_slug = w.lesson_slug
+     AND c.cue_index > w.prev_last_index
+     AND c.cue_index <= w.last_cue_index
+    WHERE NOT c.is_valid OR FLOOR(c.cue_start / 40) <> w.bucket_id
+)
+SELECT w.lesson_slug, w.prev_source_id, w.source_id,
+       w.prev_last_index, w.first_cue_index,
+       COUNT(s.cue_index)                         AS skipped_indexes,
+       COUNT_IF(NOT s.is_valid)                   AS excluded_malformed,
+       COUNT_IF(s.is_valid)                       AS unexplained_skips,
+       ARRAY_AGG(s.cue_index) WITHIN GROUP (ORDER BY s.cue_index) AS skipped_cue_indexes,
+       ROUND(w.start_second - w.prev_end_second, 1) AS time_gap_seconds
+FROM windows w
+LEFT JOIN skipped s ON s.lesson_slug = w.lesson_slug AND s.source_id = w.source_id
+GROUP BY w.lesson_slug, w.prev_source_id, w.source_id, w.bucket_id,
+         w.prev_last_index, w.first_cue_index, w.start_second, w.prev_end_second
+HAVING COUNT(s.cue_index) > 0
+ORDER BY w.lesson_slug, w.bucket_id;
+
+-- Trailing cues after the last window (would be missed by the check above).
+-- Expect 0 rows, or only malformed cues.
+SELECT c.lesson_slug, c.cue_index, c.is_valid, c.cue_start, c.cue_end
+FROM hw1_transcript_cues c
+JOIN (SELECT lesson_slug, MAX(last_cue_index) AS max_index
+      FROM hw1_cue_chunks GROUP BY lesson_slug) m
+  ON m.lesson_slug = c.lesson_slug
+WHERE c.cue_index > m.max_index
+ORDER BY c.lesson_slug, c.cue_index;
+
+-- END CUE CORPUS
