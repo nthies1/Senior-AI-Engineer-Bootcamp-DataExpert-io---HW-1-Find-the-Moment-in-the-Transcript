@@ -1,0 +1,8 @@
+Both methods rank the right part of the lecture first, but the character method's citation would play about 75 seconds of unrelated material before the answer.
+
+Character chunk t0012, rank 1: the chunk opens with a tangent about turning a comedian video into a "Donald Trump count" metric. The answer is only in its last ~300 characters: platforms "charge you … based on the size of the file," and converting to MP3 first "is gonna save you 90% or 95% on getting the transcript." A student jumping to 888.4 s would hear the tangent first. The chunk is about 1,500 characters and 85 seconds long, and the answer is a small part of it. That probably explains its lower similarity (0.428).
+Cue window cue:24, rank 1: this ~40-second window starts right at the explanation ("based on the size of the file and MP4 and MP3 are dramatically different sizes … save you 90% or 95%"). Jumping to 963.2 s lands on the answer, and the tighter, focused text scores higher (0.541).
+A plausible distractor: the character method's rank 3 chunk, t0010 (740.7 s), says to "turn it into an MP3 and then get the transcripts." It shares the question's keywords, but it only describes the step and never explains why. The cue method's rank 2, cue:18 (720.3 s), retrieves the same passage, so both methods are drawn to it. Neither puts it above the real answer.
+Takeaway
+
+The two methods find the same evidence, but the shorter cue windows give a citation that lands on it. The default rule of jumping to the chunk's start, applied to both methods, penalizes long character chunks whose answer sits near the end.
